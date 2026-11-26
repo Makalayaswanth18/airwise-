@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Airwise: Urban Air Quality Assistant</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;700;800&family=Source+Sans+3:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#14232b;--mist:#eaf0f2;--card:#fff;--muted:#53656e;--tint:#2e9e6b;--bg:#e3f1ea;
+--font-d:'Bricolage Grotesque',system-ui,sans-serif;--font-b:'Source Sans 3',system-ui,sans-serif}
+body[data-band=good]{--tint:#2e9e6b;--bg:#e3f1ea}
+body[data-band=moderate]{--tint:#b98300;--bg:#f6efd8}
+body[data-band=sensitive]{--tint:#d06a17;--bg:#f8e7d6}
+body[data-band=unhealthy]{--tint:#c8412f;--bg:#f6dcd7}
+body[data-band=veryunhealthy]{--tint:#7b3fa0;--bg:#eadff2}
+body[data-band=hazardous]{--tint:#6e1f2e;--bg:#ecd5da}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 17px/1.55 var(--font-b);transition:background .6s}
+main{max-width:880px;margin:0 auto;padding:28px 20px 56px}
+h1{font:800 clamp(28px,5vw,42px)/1.1 var(--font-d);margin:0 0 6px}
+.sub{color:var(--muted);margin:0 0 22px;max-width:56ch}
+form{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:26px}
+input,select,button{font:inherit;padding:11px 14px;border:1.5px solid #b9c7cd;border-radius:10px;background:#fff;color:var(--ink)}
+input{flex:1 1 220px}
+button{background:var(--ink);color:#fff;border-color:var(--ink);font-weight:600;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}
+:focus-visible{outline:3px solid var(--tint);outline-offset:2px}
+.hero{display:flex;align-items:flex-end;gap:22px;flex-wrap:wrap;margin-bottom:8px}
+.num{font:800 clamp(96px,22vw,168px)/.85 var(--font-d);color:var(--tint);letter-spacing:-.04em}
+.hero .meta{padding-bottom:8px}
+.band{font:700 24px var(--font-d)}
+.place{color:var(--muted)}
+.scale{position:relative;height:12px;border-radius:6px;margin:18px 0 6px;background:linear-gradient(90deg,#2e9e6b 0 10%,#d9b11b 10% 20%,#e07b2a 20% 30%,#c8412f 30% 40%,#7b3fa0 40% 60%,#6e1f2e 60% 100%)}
+.pin{position:absolute;top:-6px;width:4px;height:24px;background:var(--ink);border-radius:2px;transition:left .6s}
+.scalelab{display:flex;justify-content:space-between;font-size:14px;color:var(--muted)}
+.summary{font:600 20px/1.35 var(--font-d);margin:22px 0 4px}
+.risk{margin:0 0 24px;color:var(--muted)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:680px){.grid{grid-template-columns:1fr}}
+section.box{background:var(--card);border-radius:14px;padding:18px 20px;border-left:6px solid var(--tint)}
+section.box h2{font:700 19px var(--font-d);margin:0 0 8px}
+ul{margin:0;padding-left:20px}li{margin:7px 0}
+.wide{grid-column:1/-1}
+.chart{display:flex;align-items:flex-end;gap:3px;height:96px;margin-top:10px}
+.bar{flex:1;border-radius:3px 3px 0 0;min-height:4px;background:var(--tint);opacity:.45}
+.bar.best{opacity:1;outline:2px solid var(--ink)}
+.chartlab{display:flex;justify-content:space-between;font-size:13px;color:var(--muted);margin-top:4px}
+.pol{display:flex;gap:18px;flex-wrap:wrap;margin-top:6px;font-size:15px;color:var(--muted)}
+.err{background:#fff;border-left:6px solid #c8412f;padding:14px 16px;border-radius:10px}
+.foot{margin-top:26px;font-size:14px;color:var(--muted)}
+[hidden]{display:none}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body data-band="good">
+<main>
+<h1>What are you breathing right now?</h1>
+<p class="sub" id="desc">Live air quality for your city, plus low-emission habits and indoor air fixes matched to who you're protecting.</p>
+<form id="f" aria-describedby="desc">
+  <input id="city" value="Hyderabad" maxlength="80" aria-label="City or area" required>
+  <select id="profile" aria-label="Who is affected">
+    <option value="general">General adult</option><option value="child">Child</option><option value="elderly">Older adult</option>
+    <option value="asthma">Asthma / breathing issues</option><option value="athlete">Runner / outdoor athlete</option><option value="pregnant">Pregnant</option>
+  </select>
+  <button id="go" type="submit">Check air</button>
+</form>
+<div id="out" role="status" aria-live="polite"></div>
+<p class="foot">Data: Open-Meteo air quality (US AQI). Advice: Google Gemini. General guidance, not medical advice.</p>
+</main>
+<script>
+const $=s=>document.querySelector(s), out=$("#out");
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function load(){
+  const btn=$("#go"); btn.disabled=true; btn.textContent="Checking…";
+  out.innerHTML='<p>Fetching live air data…</p>';
+  try{
+    const r=await fetch(`/api/air?city=${encodeURIComponent($("#city").value)}&profile=${$("#profile").value}`);
+    const d=await r.json();
+    if(!r.ok) throw new Error(d.error||"Something went wrong.");
+    render(d);
+  }catch(e){ out.innerHTML=`<div class="err" role="alert">${esc(e.message)}</div>`; }
+  btn.disabled=false; btn.textContent="Check air";
+}
+function render(d){
+  document.body.dataset.band=d.band.key;
+  const a=d.advice, max=Math.max(...d.hours.map(h=>h.aqi),50);
+  const pin=Math.min(d.aqi/300,1)*100;
+  const bars=d.hours.map(h=>`<div class="bar ${h.time.slice(11,16)===d.bestHour?'best':''}" style="height:${Math.max(h.aqi/max*100,4)}%" title="${h.time.slice(11,16)}: AQI ${h.aqi}"></div>`).join("");
+  const li=arr=>arr.map(x=>`<li>${esc(x)}</li>`).join("");
+  const p=d.pollutants, f=v=>v==null?"n/a":Math.round(v);
+  out.innerHTML=`
+  <div class="hero"><div class="num">${d.aqi}</div><div class="meta"><div class="band">${esc(d.band.label)}</div><div class="place">${esc(d.place)}</div></div></div>
+  <div class="scale" aria-hidden="true"><div class="pin" style="left:calc(${pin}% - 2px)"></div></div>
+  <div class="scalelab"><span>0</span><span>100</span><span>200</span><span>300+</span></div>
+  <p class="summary">${esc(a.summary)}</p><p class="risk">${esc(a.health_risk)}</p>
+  <div class="grid">
+    <section class="box"><h2>Low-emission routines</h2><ul>${li(a.routines)}</ul></section>
+    <section class="box"><h2>Indoor air hacks</h2><ul>${li(a.indoor_hacks)}</ul></section>
+    <section class="box wide"><h2>Best time outside: ${esc(d.bestHour)}</h2><p style="margin:0">${esc(a.best_time_note)}</p>
+      <div class="chart" role="img" aria-label="AQI forecast for the next 24 hours">${bars}</div>
+      <div class="chartlab"><span>Now</span><span>+12h</span><span>+24h</span></div>
+      <div class="pol"><span>PM2.5 ${f(p.pm2_5)}</span><span>PM10 ${f(p.pm10)}</span><span>NO₂ ${f(p.no2)}</span><span>O₃ ${f(p.o3)}</span><span>µg/m³</span></div>
+    </section>
+  </div>`;
+}
+$("#f").addEventListener("submit",e=>{e.preventDefault();load();});
+load();
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "name": "airwise",
+  "version": "1.0.0",
+  "description": "Urban Air Quality Assistant: live AQI + Gemini-powered low-emission routines and indoor air hacks",
+  "main": "server.js",
+  "scripts": { "start": "node server.js", "test": "node --test test/server.test.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": { "express": "^4.19.2" }
+}
