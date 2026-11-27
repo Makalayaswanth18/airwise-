@@ -5,7 +5,7 @@ app.use(express.json({ limit: "10kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const GEMINI_KEY = process.env.GEMINI_API_KEY;
-const MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const MODELS = [process.env.GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"].filter(Boolean);
 const PROFILES = ["general", "child", "elderly", "asthma", "athlete", "pregnant"];
 
 // Simple in-memory rate limit: 20 requests / minute / IP
@@ -27,11 +27,13 @@ function band(aqi) {
 }
 
 // Rule-based fallback so the app still answers if Gemini is down or rate-limited
-function fallback(b) {
+const PROFILE_NOTE = {general:"",child:" Children breathe faster and are more affected, so keep play indoors on bad days.",elderly:" Older adults should avoid outdoor exertion and keep medication handy.",asthma:" With asthma, keep your inhaler with you and avoid outdoor exercise when AQI is above 100.",athlete:" Move hard workouts indoors or to the cleanest hour; avoid running near traffic.",pregnant:" Limit outdoor time on bad days and wear a well-fitted N95 mask if you must go out."};
+
+function fallback(b, profile = "general") {
   const high = ["unhealthy", "veryunhealthy", "hazardous"].includes(b.key);
   return {
     summary: high ? "Air is polluted right now. Limit time outdoors." : b.key === "good" ? "Air is clean. Normal activity is fine." : "Air is acceptable, but sensitive people should take care.",
-    health_risk: high ? "Everyone may feel irritation; sensitive groups face real risk." : "Low risk for most people; sensitive groups may notice symptoms.",
+    health_risk: (high ? "Everyone may feel irritation; sensitive groups face real risk." : "Low risk for most people; sensitive groups may notice symptoms.") + (PROFILE_NOTE[profile] || ""),
     routines: ["Switch one short trip to walking, cycling or the metro.", "Carpool or combine errands into one trip.", "Avoid idling your engine; switch it off at signals over 30 seconds."],
     indoor_hacks: ["Keep windows closed during the worst hours; ventilate when AQI is lowest.", "Run a HEPA purifier or a DIY box-fan filter in the room you sleep in.", "Damp-mop instead of sweeping, and use the kitchen chimney while cooking."],
     best_time_note: "Plan outdoor activity in the lowest-AQI hours shown in the chart.",
@@ -40,29 +42,31 @@ function fallback(b) {
 }
 
 async function askGemini({ place, aqi, b, pollutants, profile, bestHour }) {
-  if (!GEMINI_KEY) return fallback(b);
+  if (!GEMINI_KEY) return fallback(b, profile);
   const prompt = `You are an urban air quality advisor for Indian cities. Be specific, practical and brief. No medical diagnosis.
 Location: ${place}. Current US AQI: ${aqi} (${b.label}). Pollutants (µg/m³): ${JSON.stringify(pollutants)}.
 Person affected: ${profile}. Lowest-AQI hour today: ${bestHour}.
 Return JSON only with keys: summary (1 sentence), health_risk (1-2 sentences tailored to the person affected), routines (array of exactly 3 low-emission daily routine suggestions for city life, each under 22 words), indoor_hacks (array of exactly 3 indoor air tips, each under 22 words), best_time_note (1 sentence on when to go outside).`;
   try {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { responseMimeType: "application/json", temperature: 0.4 }
-      }),
-      signal: AbortSignal.timeout(15000)
-    });
-    if (!r.ok) throw new Error("gemini " + r.status);
-    const j = await r.json();
-    const out = JSON.parse(j.candidates[0].content.parts[0].text);
-    if (!Array.isArray(out.routines) || !Array.isArray(out.indoor_hacks)) throw new Error("bad shape");
-    return { ...out, source: "gemini" };
+    let lastErr = "no model";
+    for (const model of MODELS) {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.4 } }),
+        signal: AbortSignal.timeout(15000)
+      });
+      if (r.status === 404) { lastErr = "gemini 404 for " + model; continue; }
+      if (!r.ok) throw new Error("gemini " + r.status);
+      const j = await r.json();
+      const out = JSON.parse(j.candidates[0].content.parts[0].text);
+      if (!Array.isArray(out.routines) || !Array.isArray(out.indoor_hacks)) throw new Error("bad shape");
+      return { ...out, source: "gemini" };
+    }
+    throw new Error(lastErr);
   } catch (e) {
     console.error("Gemini failed:", e.message);
-    return fallback(b);
+    return fallback(b, profile);
   }
 }
 
