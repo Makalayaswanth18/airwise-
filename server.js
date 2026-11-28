@@ -42,32 +42,33 @@ function fallback(b, profile = "general") {
 }
 
 async function askGemini({ place, aqi, b, pollutants, profile, bestHour }) {
-  if (!GEMINI_KEY) return fallback(b, profile);
+  if (!GEMINI_KEY) return { ...fallback(b, profile), reason: "no_api_key_set" };
   const prompt = `You are an urban air quality advisor for Indian cities. Be specific, practical and brief. No medical diagnosis.
-Location: ${place}. Current US AQI: ${aqi} (${b.label}). Pollutants (µg/m³): ${JSON.stringify(pollutants)}.
+Location: ${place}. Current US AQI: ${aqi} (${b.label}). Pollutants (ug/m3): ${JSON.stringify(pollutants)}.
 Person affected: ${profile}. Lowest-AQI hour today: ${bestHour}.
 Return JSON only with keys: summary (1 sentence), health_risk (1-2 sentences tailored to the person affected), routines (array of exactly 3 low-emission daily routine suggestions for city life, each under 22 words), indoor_hacks (array of exactly 3 indoor air tips, each under 22 words), best_time_note (1 sentence on when to go outside).`;
-  try {
-    let lastErr = "no model";
-    for (const model of MODELS) {
+  const reasons = [];
+  for (const model of MODELS) {
+    try {
+      const cfg = { responseMimeType: "application/json", temperature: 0.4 };
+      if (model.startsWith("gemini-2.5")) cfg.thinkingConfig = { thinkingBudget: 0 };
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { responseMimeType: "application/json", temperature: 0.4 } }),
-        signal: AbortSignal.timeout(15000)
+        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: cfg }),
+        signal: AbortSignal.timeout(10000)
       });
-      if (r.status === 404) { lastErr = "gemini 404 for " + model; continue; }
-      if (!r.ok) throw new Error("gemini " + r.status);
+      if (!r.ok) { reasons.push(model + ":" + r.status); continue; }
       const j = await r.json();
       const out = JSON.parse(j.candidates[0].content.parts[0].text);
-      if (!Array.isArray(out.routines) || !Array.isArray(out.indoor_hacks)) throw new Error("bad shape");
+      if (!Array.isArray(out.routines) || !Array.isArray(out.indoor_hacks)) throw new Error("bad_shape");
       return { ...out, source: "gemini" };
+    } catch (e) {
+      reasons.push(model + ":" + (e.name || "error"));
     }
-    throw new Error(lastErr);
-  } catch (e) {
-    console.error("Gemini failed:", e.message);
-    return fallback(b, profile);
   }
+  console.error("Gemini failed:", reasons.join(", "));
+  return { ...fallback(b, profile), reason: reasons.join(", ") };
 }
 
 const cache = new Map(); // key -> {t, data}; 10 min TTL keeps Gemini + API calls low
@@ -104,6 +105,24 @@ app.get("/api/air", async (req, res) => {
     console.error(e);
     res.status(500).json({ error: "Couldn't fetch air data. Check your connection and try again." });
   }
+});
+
+app.get("/api/status", async (req, res) => {
+  const out = { keyPresent: !!GEMINI_KEY, models: [] };
+  if (GEMINI_KEY) {
+    for (const model of MODELS) {
+      try {
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
+          body: JSON.stringify({ contents: [{ parts: [{ text: "Reply with the word OK" }] }] }),
+          signal: AbortSignal.timeout(8000)
+        });
+        out.models.push({ model, status: r.status });
+      } catch (e) { out.models.push({ model, status: e.name || "error" }); }
+    }
+  }
+  res.json(out);
 });
 
 app.get("/healthz", (_, res) => res.send("ok"));
