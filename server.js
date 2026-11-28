@@ -50,6 +50,34 @@ function fallback(b, profile = "general") {
   };
 }
 
+function pickModels(list) {
+  return list
+    .filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
+    .map(m => String(m.name).replace("models/", ""))
+    .filter(n => /flash/.test(n) && !/image|tts|audio|live|robotics|computer|embedding|native|thinking|exp/.test(n))
+    .sort((x, y) => {
+      const kx = (/latest/.test(x) ? 0 : 1) * 2 + (/lite/.test(x) ? 1 : 0);
+      const ky = (/latest/.test(y) ? 0 : 1) * 2 + (/lite/.test(y) ? 1 : 0);
+      return kx - ky || y.localeCompare(x);
+    })
+    .slice(0, 5);
+}
+
+let modelCache = { t: 0, list: [] };
+async function getModels() {
+  if (modelCache.list.length && Date.now() - modelCache.t < 10 * 60 * 1000) return modelCache.list;
+  try {
+    const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200", {
+      headers: { "x-goog-api-key": GEMINI_KEY }, signal: AbortSignal.timeout(8000)
+    });
+    if (r.ok) {
+      const picked = pickModels((await r.json()).models || []);
+      if (picked.length) { modelCache = { t: Date.now(), list: picked }; return picked; }
+    }
+  } catch (e) { /* fall through to static list */ }
+  return MODELS;
+}
+
 async function askGemini({ place, aqi, b, pollutants, profile, bestHour }) {
   if (!GEMINI_KEY) return { ...fallback(b, profile), reason: "no_api_key_set" };
   const prompt = `You are an urban air quality advisor for Indian cities. Be specific, practical and brief. No medical diagnosis.
@@ -57,23 +85,31 @@ Location: ${place}. Current US AQI: ${aqi} (${b.label}). Pollutants (ug/m3): ${J
 Person affected: ${profile}. Lowest-AQI hour today: ${bestHour}.
 Return JSON only with keys: summary (1 sentence), health_risk (1-2 sentences tailored to the person affected), routines (array of exactly 3 low-emission daily routine suggestions for city life, each under 22 words), indoor_hacks (array of exactly 3 indoor air tips, each under 22 words), best_time_note (1 sentence on when to go outside).`;
   const reasons = [];
-  for (const model of MODELS) {
-    try {
-      const cfg = { responseMimeType: "application/json", temperature: 0.4 };
-      if (model.startsWith("gemini-2.5")) cfg.thinkingConfig = { thinkingBudget: 0 };
-      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
-        body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: cfg }),
-        signal: AbortSignal.timeout(10000)
-      });
-      if (!r.ok) { reasons.push(model + ":" + r.status); continue; }
-      const j = await r.json();
-      const out = JSON.parse(j.candidates[0].content.parts[0].text);
-      if (!Array.isArray(out.routines) || !Array.isArray(out.indoor_hacks)) throw new Error("bad_shape");
-      return { ...out, source: "gemini" };
-    } catch (e) {
-      reasons.push(model + ":" + (e.name || "error"));
+  for (const model of await getModels()) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const cfg = { responseMimeType: "application/json", temperature: 0.4 };
+        if (model.startsWith("gemini-2.5")) cfg.thinkingConfig = { thinkingBudget: 0 };
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: cfg }),
+          signal: AbortSignal.timeout(12000)
+        });
+        if (r.status === 503 || r.status === 429) {
+          reasons.push(model + ":" + r.status);
+          await new Promise(res => setTimeout(res, 800));
+          continue;
+        }
+        if (!r.ok) { reasons.push(model + ":" + r.status); break; }
+        const j = await r.json();
+        const out = JSON.parse(j.candidates[0].content.parts[0].text);
+        if (!Array.isArray(out.routines) || !Array.isArray(out.indoor_hacks)) throw new Error("bad_shape");
+        return { ...out, source: "gemini" };
+      } catch (e) {
+        reasons.push(model + ":" + (e.name || "error"));
+        break;
+      }
     }
   }
   console.error("Gemini failed:", reasons.join(", "));
@@ -119,7 +155,9 @@ app.get("/api/air", async (req, res) => {
 app.get("/api/status", async (req, res) => {
   const out = { keyPresent: !!GEMINI_KEY, models: [] };
   if (GEMINI_KEY) {
-    for (const model of MODELS) {
+    const names = await getModels();
+    out.available = names;
+    for (const model of names.slice(0, 3)) {
       try {
         const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
           method: "POST",
@@ -136,4 +174,4 @@ app.get("/api/status", async (req, res) => {
 
 app.get("/healthz", (_, res) => res.send("ok"));
 if (require.main === module) app.listen(process.env.PORT || 8080, () => console.log("Airwise running"));
-module.exports = { app, band, fallback };
+module.exports = { app, band, fallback, pickModels };
