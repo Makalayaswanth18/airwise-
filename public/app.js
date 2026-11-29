@@ -1,109 +1,54 @@
 "use strict";
 
-const MAX_SCALE_AQI = 400;
-const SCALE_LABELS = [0, 100, 200, 300];
-const DEFAULT_TIME_NOTE = "Plan outdoor activity in the lowest-AQI hours shown in the chart.";
-
-/** Escape text before inserting it into HTML. */
-function escapeHtml(value) {
-  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  return String(value).replace(/[&<>"']/g, (c) => entities[c]);
-}
-
-/** Position of an AQI value on the 0-400 scale, as a percentage clamped to 0-100. */
-function aqiToPercent(aqi) {
-  return Math.min(Math.max(aqi / MAX_SCALE_AQI, 0), 1) * 100;
-}
-
-const listItems = (items) => items.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
-const hourOf = (time) => time.slice(11, 16);
-
-function scaleLabels() {
-  const marks = SCALE_LABELS.map((n) => {
-    const style = n === 0 ? "left:0;transform:none" : `left:${aqiToPercent(n)}%`;
-    return `<span style="${style}">${n}</span>`;
-  });
-  marks.push('<span style="right:0;transform:none">400+</span>');
-  return marks.join("");
-}
-
-function chartBars(hours, bestLabel) {
-  const max = Math.max(...hours.map((h) => h.aqi), 50);
-  return hours.map((h) => {
-    const best = hourOf(h.time) === bestLabel ? " best" : "";
-    return `<div class="bar${best}" style="height:${Math.max((h.aqi / max) * 100, 4)}%" title="${hourOf(h.time)}: AQI ${h.aqi}"></div>`;
-  }).join("");
-}
-
-function hoursTable(hours) {
-  const rows = hours.map((h) => `<tr><td>${hourOf(h.time)}</td><td>${h.aqi}</td></tr>`).join("");
-  return `<details><summary>Show hourly values</summary><table><caption class="sr-only">Forecast AQI by hour</caption><thead><tr><th scope="col">Hour</th><th scope="col">AQI</th></tr></thead><tbody>${rows}</tbody></table></details>`;
-}
-
-/** Build the results markup for one /api/air response. */
-function renderResults(data) {
-  const { advice: a, pollutants: p } = data;
-  const isAi = a.source === "gemini";
-  const fmt = (v) => (v === null || v === undefined ? "n/a" : Math.round(v));
-  const chartLabel = `AQI forecast for the next 24 hours. Cleanest hour is ${data.bestHour}.`;
-  return `
-  <div class="hero"><div class="num">${data.aqi}</div>
-    <div class="meta"><div class="band">${escapeHtml(data.band.label)}</div><div class="place">${escapeHtml(data.place)}</div></div></div>
-  <div class="scale" role="meter" aria-label="Air quality index" aria-valuemin="0" aria-valuemax="${MAX_SCALE_AQI}" aria-valuenow="${data.aqi}" aria-valuetext="AQI ${data.aqi}, ${escapeHtml(data.band.label)}">
-    <div class="pin" style="left:calc(${aqiToPercent(data.aqi)}% - 2px)"></div></div>
-  <div class="scalelab" aria-hidden="true">${scaleLabels()}</div>
-  <span class="badge">${isAi ? "AI-generated advice (Gemini)" : "Rule-based advice"}</span>
-  <h2 class="summary">${escapeHtml(a.summary)}</h2><p class="risk">${escapeHtml(a.health_risk)}</p>
-  <div class="grid">
-    <section class="box" aria-labelledby="h-routines"><h2 id="h-routines">Low-emission routines</h2><ul>${listItems(a.routines)}</ul></section>
-    <section class="box" aria-labelledby="h-indoor"><h2 id="h-indoor">Indoor air hacks</h2><ul>${listItems(a.indoor_hacks)}</ul></section>
-    <section class="box wide" aria-labelledby="h-time"><h2 id="h-time">Best time outside: ${escapeHtml(data.bestHour)}</h2>
-      <p style="margin:0">${escapeHtml(a.best_time_note || DEFAULT_TIME_NOTE)}</p>
-      <div class="chart" role="img" aria-label="${chartLabel}">${chartBars(data.hours, data.bestHour)}</div>
-      <div class="chartlab" aria-hidden="true"><span>Now</span><span>+12h</span><span>+24h</span></div>
-      ${hoursTable(data.hours)}
-      <div class="pol"><span>PM2.5 ${fmt(p.pm2_5)}</span><span>PM10 ${fmt(p.pm10)}</span><span>NO&#8322; ${fmt(p.no2)}</span><span>O&#8323; ${fmt(p.o3)}</span><span>&micro;g/m&sup3;</span></div>
-    </section>
-  </div>`;
-}
-
-async function loadAir({ focusResults = false } = {}) {
+/** Page controller: reads the form, calls the API and hands the response to the renderer. */
+(function () {
+  const renderer = AirwiseRender.createRenderer(document);
+  const form = document.getElementById("search");
   const results = document.getElementById("results");
   const button = document.getElementById("go");
-  const city = document.getElementById("city").value;
-  const profile = document.getElementById("profile").value;
+  const sourceNote = document.getElementById("source");
 
-  button.disabled = true;
-  button.textContent = "Checking…";
-  results.setAttribute("aria-busy", "true");
-  results.innerHTML = "<p>Fetching live air data…</p>";
-  try {
-    const res = await fetch(`/api/air?city=${encodeURIComponent(city)}&profile=${encodeURIComponent(profile)}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Something went wrong.");
-    document.body.dataset.band = data.band.key;
-    results.innerHTML = renderResults(data);
-    document.getElementById("source").textContent = data.advice.source === "gemini"
-      ? "Advice: generated by Google Gemini."
-      : "Advice: rule-based guidance (AI service unavailable right now).";
-  } catch (err) {
-    results.innerHTML = `<div class="err" role="alert">${escapeHtml(err.message)}</div>`;
-  } finally {
-    button.disabled = false;
-    button.textContent = "Check air";
-    results.setAttribute("aria-busy", "false");
-    if (focusResults) results.focus({ preventScroll: true });
+  const SOURCE_TEXT = {
+    gemini: "Advice: generated by Google Gemini.",
+    rules: "Advice: rule-based guidance (AI service unavailable right now).",
+  };
+
+  function setBusy(busy) {
+    button.disabled = busy;
+    button.textContent = busy ? "Checking…" : "Check air";
+    results.setAttribute("aria-busy", String(busy));
   }
-}
 
-if (typeof document !== "undefined") {
-  document.getElementById("search").addEventListener("submit", (event) => {
+  async function fetchReport() {
+    const params = new URLSearchParams({
+      city: document.getElementById("city").value,
+      profile: document.getElementById("profile").value,
+    });
+    const response = await fetch(`/api/air?${params}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Something went wrong.");
+    return data;
+  }
+
+  async function loadAir({ focusResults = false } = {}) {
+    setBusy(true);
+    results.replaceChildren(renderer.renderLoading());
+    try {
+      const data = await fetchReport();
+      document.body.dataset.band = data.band.key;
+      results.replaceChildren(renderer.renderResults(data));
+      sourceNote.textContent = SOURCE_TEXT[data.advice.source] || SOURCE_TEXT.rules;
+    } catch (error) {
+      results.replaceChildren(renderer.renderError(error.message));
+    } finally {
+      setBusy(false);
+      if (focusResults) results.focus({ preventScroll: true });
+    }
+  }
+
+  form.addEventListener("submit", (event) => {
     event.preventDefault();
     loadAir({ focusResults: true });
   });
   loadAir();
-}
-
-if (typeof module !== "undefined") {
-  module.exports = { escapeHtml, aqiToPercent, renderResults, chartBars };
-}
+})();

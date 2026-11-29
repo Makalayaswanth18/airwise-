@@ -17,6 +17,6 @@ module.exports = [
   },
   {
     files: ["public/**/*.js"],
-    languageOptions: { sourceType: "script", globals: { ...globals.browser, module: "readonly" } },
+    languageOptions: { sourceType: "script", globals: { ...globals.browser, module: "readonly", AirwiseRender: "readonly" } },
   },
 ];

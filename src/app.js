@@ -2,8 +2,7 @@
 const path = require("path");
 const express = require("express");
 const config = require("./config");
-const { band, geocode, fetchAirQuality, bestHour } = require("./aqi");
-const { fallback } = require("./fallback");
+const { parseAirQuery, buildAirReport } = require("./air-report");
 const { createGeminiClient } = require("./gemini");
 const { TtlCache } = require("./cache");
 const { createRateLimiter } = require("./rate-limit");
@@ -62,34 +61,15 @@ function createApp(options = {}) {
   app.use("/api", createRateLimiter(rateLimit));
 
   app.get("/api/air", asyncHandler(async (req, res) => {
-    const city = String(req.query.city || config.DEFAULT_CITY).trim().slice(0, config.MAX_CITY_LENGTH);
-    const profile = config.PROFILES.includes(req.query.profile) ? req.query.profile : "general";
-    if (!city) throw new HttpError(400, "Enter a city or area name.");
-
-    const cacheKey = `${city.toLowerCase()}|${profile}`;
+    const query = parseAirQuery(req.query);
+    const cacheKey = `${query.city.toLowerCase()}|${query.profile}`;
     const cached = cache.get(cacheKey);
     if (cached) return res.json(cached);
 
-    const location = await geocode(city);
-    const air = await fetchAirQuality(location);
-    const aqiBand = band(air.aqi);
-    const best = bestHour(air.hours);
-
-    const result = await gemini.advise({
-      place: location.place, aqi: air.aqi, band: aqiBand,
-      pollutants: air.pollutants, profile, bestHour: best.label,
-    });
-    if (!result.ok && geminiApiKey) logger.error("Gemini failed:", result.reason);
-
-    const advice = result.ok
-      ? { ...result.advice, source: "gemini" }
-      : { ...fallback(aqiBand, profile), reason: result.reason };
-    const payload = {
-      place: location.place, aqi: air.aqi, band: aqiBand, pollutants: air.pollutants,
-      hours: air.hours, bestHour: best.label, profile, advice,
-    };
-    if (result.ok) cache.set(cacheKey, payload); // never cache degraded answers
-    return res.json(payload);
+    const report = await buildAirReport(query, gemini);
+    if (!report.aiAnswered && geminiApiKey) logger.error("Gemini failed:", report.reason);
+    if (report.aiAnswered) cache.set(cacheKey, report.payload); // never cache degraded answers
+    return res.json(report.payload);
   }));
 
   app.get("/api/status", asyncHandler(async (_req, res) => {
